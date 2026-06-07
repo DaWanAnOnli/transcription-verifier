@@ -25,7 +25,14 @@ from typing import Any, BinaryIO
 
 from . import config, db, models, srt_utils
 from .chunking import assign_cues_to_chunks, compute_chunks
-from .errors import InvalidInput, JobBusy, JobNotFound
+from .errors import (
+    ChunkNotFound,
+    InvalidInput,
+    JobBusy,
+    JobNotFound,
+    NotAllFinished,
+    ResourceNotFound,
+)
 from .media import get_backend
 
 
@@ -390,3 +397,287 @@ def list_exports(job_id: str, conn: sqlite3.Connection | None = None) -> list[mo
         size = path.stat().st_size if path.is_file() else 0
         exports.append(models.ExportInfo(filename=filename, exported_at=r["ts"], size=size))
     return exports
+
+
+# ------------------------------------------------------- chunks / editing
+
+def _plain_job_row(conn: sqlite3.Connection, job_id: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise JobNotFound(f"no job with id {job_id}")
+    return row
+
+
+def require_job(job_id: str) -> None:
+    """Raise JobNotFound unless the job exists (lightweight existence check)."""
+    _plain_job_row(db.get_conn(), job_id)
+
+
+def _require_ready(row: sqlite3.Row) -> None:
+    if row["status"] != "ready":
+        raise JobBusy(f"job is not ready (status: {row['status']})")
+
+
+def _event_from_row(row: sqlite3.Row) -> models.Event:
+    return models.Event(
+        id=row["id"],
+        type=row["type"],
+        ts=row["ts"],
+        chunk_idx=row["chunk_idx"],
+        payload=json.loads(row["payload"]) if row["payload"] else None,
+    )
+
+
+def list_events(job_id: str, chunk_idx: int | None = None, limit: int = 200) -> list[models.Event]:
+    """Event history, newest first."""
+    conn = db.get_conn()
+    _plain_job_row(conn, job_id)
+    sql = "SELECT * FROM events WHERE job_id = ?"
+    args: list[Any] = [job_id]
+    if chunk_idx is not None:
+        sql += " AND chunk_idx = ?"
+        args.append(chunk_idx)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(max(1, min(int(limit), 1000)))
+    return [_event_from_row(r) for r in conn.execute(sql, args).fetchall()]
+
+
+_CHUNK_HISTORY_LIMIT = 100
+
+
+def _chunk_detail(conn: sqlite3.Connection, job_id: str, idx: int) -> models.ChunkDetail:
+    chunk = conn.execute(
+        "SELECT * FROM chunks WHERE job_id = ? AND idx = ?", (job_id, idx)
+    ).fetchone()
+    if chunk is None:
+        raise ChunkNotFound(f"job has no chunk {idx}")
+    cue_rows = conn.execute(
+        "SELECT * FROM cues WHERE job_id = ? AND chunk_idx = ?"
+        " ORDER BY start_ms, cue_index",
+        (job_id, idx),
+    ).fetchall()
+    (chunk_count,) = conn.execute(
+        "SELECT chunk_count FROM jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+    history_rows = conn.execute(
+        "SELECT * FROM events WHERE job_id = ? AND chunk_idx = ? ORDER BY id DESC LIMIT ?",
+        (job_id, idx, _CHUNK_HISTORY_LIMIT),
+    ).fetchall()
+    return models.ChunkDetail(
+        idx=idx,
+        start_ms=chunk["start_ms"],
+        end_ms=chunk["end_ms"],
+        finished=bool(chunk["finished"]),
+        changed=any(r["current_text"] != r["original_text"] for r in cue_rows),
+        has_prev=idx > 0,
+        has_next=idx < chunk_count - 1,
+        cues=[
+            models.CueView(
+                cue_index=r["cue_index"],
+                srt_number=r["srt_number"],
+                start_ms=r["start_ms"],
+                end_ms=r["end_ms"],
+                original_text=r["original_text"],
+                current_text=r["current_text"],
+            )
+            for r in cue_rows
+        ],
+        history=[_event_from_row(r) for r in history_rows],
+    )
+
+
+def get_chunk(job_id: str, idx: int) -> models.ChunkDetail:
+    conn = db.get_conn()
+    _plain_job_row(conn, job_id)
+    return _chunk_detail(conn, job_id, idx)
+
+
+def save_chunk(job_id: str, idx: int, cue_edits: list[models.SaveCueIn]) -> models.ChunkDetail:
+    """Commit the chunk's cue texts (single transaction + one chunk_saved event).
+
+    Every save is recorded — including no-op saves (empty ``changes``), which
+    document that Save was pressed. "Changed" remains derived against the
+    immutable original text.
+    """
+    conn = db.get_conn()
+    row = _plain_job_row(conn, job_id)
+    _require_ready(row)
+    with conn:
+        if conn.execute(
+            "SELECT 1 FROM chunks WHERE job_id = ? AND idx = ?", (job_id, idx)
+        ).fetchone() is None:
+            raise ChunkNotFound(f"job has no chunk {idx}")
+        current = {
+            r["cue_index"]: r["current_text"]
+            for r in conn.execute(
+                "SELECT cue_index, current_text FROM cues WHERE job_id = ? AND chunk_idx = ?",
+                (job_id, idx),
+            )
+        }
+        unknown = [e.cue_index for e in cue_edits if e.cue_index not in current]
+        if unknown:
+            raise InvalidInput(f"cue(s) {unknown} are not part of chunk {idx}")
+
+        changes: list[dict[str, Any]] = []
+        for edit in cue_edits:
+            old = current[edit.cue_index]
+            if edit.text != old:
+                conn.execute(
+                    "UPDATE cues SET current_text = ? WHERE job_id = ? AND cue_index = ?",
+                    (edit.text, job_id, edit.cue_index),
+                )
+                changes.append({"cue_index": edit.cue_index, "old": old, "new": edit.text})
+                current[edit.cue_index] = edit.text
+
+        (chunk_changed,) = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM cues WHERE job_id = ? AND chunk_idx = ?"
+            " AND current_text <> original_text)",
+            (job_id, idx),
+        ).fetchone()
+        add_event(
+            conn,
+            job_id,
+            "chunk_saved",
+            chunk_idx=idx,
+            payload={"changes": changes, "chunk_changed": bool(chunk_changed)},
+        )
+    return _chunk_detail(conn, job_id, idx)
+
+
+def set_finished(job_id: str, idx: int, finished: bool) -> models.FinishOut:
+    """Toggle a chunk's finished flag; every toggle writes a timestamped event."""
+    conn = db.get_conn()
+    row = _plain_job_row(conn, job_id)
+    _require_ready(row)
+    with conn:
+        updated = conn.execute(
+            "UPDATE chunks SET finished = ? WHERE job_id = ? AND idx = ?",
+            (1 if finished else 0, job_id, idx),
+        )
+        if updated.rowcount == 0:
+            raise ChunkNotFound(f"job has no chunk {idx}")
+        add_event(conn, job_id, "finish_set" if finished else "finish_unset", chunk_idx=idx)
+        (remaining,) = conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE job_id = ? AND finished = 0", (job_id,)
+        ).fetchone()
+    return models.FinishOut(finished=finished, all_finished=remaining == 0)
+
+
+def set_position(job_id: str, chunk_index: int) -> None:
+    """Persist the last-visited chunk for resume. Not evented (navigation state)."""
+    conn = db.get_conn()
+    row = _plain_job_row(conn, job_id)
+    if not (0 <= chunk_index < row["chunk_count"]):
+        raise InvalidInput(
+            f"chunk_index must be between 0 and {max(row['chunk_count'] - 1, 0)}"
+        )
+    with conn:
+        conn.execute(
+            "UPDATE jobs SET last_chunk_index = ? WHERE id = ?", (chunk_index, job_id)
+        )
+
+
+# ---------------------------------------------------------------- export
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    return slug[:40] or "job"
+
+
+def _compose_current_srt(conn: sqlite3.Connection, job_id: str) -> tuple[str, int]:
+    cue_rows = conn.execute(
+        "SELECT srt_number, start_ms, end_ms, current_text FROM cues"
+        " WHERE job_id = ? ORDER BY cue_index",
+        (job_id,),
+    ).fetchall()
+    content = srt_utils.compose_cues(
+        (r["srt_number"], r["start_ms"], r["end_ms"], r["current_text"]) for r in cue_rows
+    )
+    return content, len(cue_rows)
+
+
+def export_job(job_id: str) -> models.ExportCreated:
+    """Write the final SRT (original timings + current text).
+
+    Gated: job must be ready AND every chunk finished. Each successful export
+    is written to a unique file (millisecond stamp + exclusive create with a
+    collision bump) and documented with a timestamped ``export`` event.
+    """
+    conn = db.get_conn()
+    row = _plain_job_row(conn, job_id)
+    _require_ready(row)
+    (unfinished,) = conn.execute(
+        "SELECT COUNT(*) FROM chunks WHERE job_id = ? AND finished = 0", (job_id,)
+    ).fetchone()
+    if row["chunk_count"] == 0 or unfinished:
+        raise NotAllFinished(
+            f"{unfinished} of {row['chunk_count']} chunk(s) are not finished yet"
+        )
+
+    content, cue_count = _compose_current_srt(conn, job_id)
+    data = content.encode("utf-8")
+    exports_dir = config.job_dir(job_id) / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%S") + f".{now.microsecond // 1000:03d}Z"
+    base = f"{_slugify(row['name'])}_verified_{stamp}"
+    filename = f"{base}.srt"
+    bump = 1
+    while True:
+        try:
+            with open(exports_dir / filename, "xb") as fh:  # exclusive create
+                fh.write(data)
+            break
+        except FileExistsError:
+            bump += 1
+            filename = f"{base}_{bump}.srt"
+
+    with conn:
+        ts = add_event(
+            conn,
+            job_id,
+            "export",
+            payload={
+                "filename": filename,
+                "path": f"exports/{filename}",
+                "cue_count": cue_count,
+            },
+        )
+    return models.ExportCreated(filename=filename, exported_at=ts)
+
+
+def compose_working_srt(job_id: str) -> tuple[str, str]:
+    """The in-progress SRT, composed fresh from the DB (derived, never stored).
+
+    Returns ``(content, suggested_filename)``.
+    """
+    conn = db.get_conn()
+    row = _plain_job_row(conn, job_id)
+    _require_ready(row)
+    content, _ = _compose_current_srt(conn, job_id)
+    return content, f"{_slugify(row['name'])}_working.srt"
+
+
+def get_export_file(job_id: str, filename: str) -> Path:
+    """Resolve an export file path; the route layer guards traversal first."""
+    conn = db.get_conn()
+    _plain_job_row(conn, job_id)
+    if filename != Path(filename).name or ".." in filename:
+        raise InvalidInput("invalid export filename")  # defense in depth
+    path = config.job_dir(job_id) / "exports" / filename
+    if not path.is_file():
+        raise ResourceNotFound(f"no export named {filename}")
+    return path
+
+
+def get_audio(job_id: str) -> tuple[Path, str]:
+    """Resolve the extracted audio track for playback."""
+    conn = db.get_conn()
+    row = _plain_job_row(conn, job_id)
+    if not row["audio_path"]:
+        raise ResourceNotFound("audio is not available for this job yet")
+    path = Path(row["audio_path"])
+    if not path.is_file():
+        raise ResourceNotFound("audio file is missing on disk")
+    return path, row["audio_mime"] or "application/octet-stream"

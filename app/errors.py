@@ -13,6 +13,10 @@ class ChunkNotFound(VerbatimError):
     """Unknown chunk index for the job. -> 404"""
 
 
+class ResourceNotFound(VerbatimError):
+    """A job sub-resource (export file, audio track) does not exist. -> 404"""
+
+
 class BadSrt(VerbatimError):
     """Uploaded SRT is empty, undecodable, or unparseable. -> 400"""
 

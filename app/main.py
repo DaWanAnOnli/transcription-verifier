@@ -15,6 +15,7 @@ from .errors import (
     JobNotFound,
     MediaError,
     NotAllFinished,
+    ResourceNotFound,
     VerbatimError,
 )
 
@@ -23,6 +24,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 _ERROR_STATUS: list[tuple[type[VerbatimError], int]] = [
     (JobNotFound, 404),
     (ChunkNotFound, 404),
+    (ResourceNotFound, 404),
     (BadSrt, 400),
     (NotAllFinished, 409),
     (JobBusy, 409),
@@ -77,6 +79,61 @@ def create_app() -> FastAPI:
     def reprocess_job(job_id: str):
         jobs.reprocess_job(job_id)
         return models.JobCreated(id=job_id, status="processing")
+
+    # ---------------------------------------------------- chunks / editing
+
+    @app.get("/api/jobs/{job_id}/chunks/{idx}", response_model=models.ChunkDetail)
+    def get_chunk(job_id: str, idx: int):
+        return jobs.get_chunk(job_id, idx)
+
+    @app.put("/api/jobs/{job_id}/chunks/{idx}", response_model=models.ChunkDetail)
+    def save_chunk(job_id: str, idx: int, body: models.SaveChunkIn):
+        return jobs.save_chunk(job_id, idx, body.cues)
+
+    @app.put("/api/jobs/{job_id}/chunks/{idx}/finished", response_model=models.FinishOut)
+    def set_finished(job_id: str, idx: int, body: models.FinishIn):
+        return jobs.set_finished(job_id, idx, body.finished)
+
+    @app.put("/api/jobs/{job_id}/position", status_code=204)
+    def set_position(job_id: str, body: models.PositionIn):
+        jobs.set_position(job_id, body.chunk_index)
+        return Response(status_code=204)
+
+    @app.get("/api/jobs/{job_id}/events", response_model=list[models.Event])
+    def list_events(job_id: str, chunk_idx: int | None = None, limit: int = 200):
+        return jobs.list_events(job_id, chunk_idx=chunk_idx, limit=limit)
+
+    # ------------------------------------------------- export / downloads
+
+    @app.post("/api/jobs/{job_id}/export", status_code=201, response_model=models.ExportCreated)
+    def export_job(job_id: str):
+        return jobs.export_job(job_id)
+
+    @app.get("/api/jobs/{job_id}/exports", response_model=list[models.ExportInfo])
+    def list_exports(job_id: str):
+        jobs.require_job(job_id)
+        return jobs.list_exports(job_id)
+
+    @app.get("/api/jobs/{job_id}/exports/{filename}")
+    def download_export(job_id: str, filename: str):
+        if filename != Path(filename).name or ".." in filename or "/" in filename or "\\" in filename:
+            raise HTTPException(status_code=400, detail="invalid export filename")
+        path = jobs.get_export_file(job_id, filename)
+        return FileResponse(path, media_type="application/x-subrip", filename=filename)
+
+    @app.get("/api/jobs/{job_id}/working.srt")
+    def download_working_srt(job_id: str):
+        content, filename = jobs.compose_working_srt(job_id)
+        return Response(
+            content=content,
+            media_type="application/x-subrip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/jobs/{job_id}/audio")
+    def get_audio(job_id: str):
+        path, mime = jobs.get_audio(job_id)
+        return FileResponse(path, media_type=mime)  # Starlette serves Range natively
 
     # ------------------------------------------------------- static / SPA
 
