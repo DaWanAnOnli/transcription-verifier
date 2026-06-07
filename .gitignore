@@ -1,0 +1,21 @@
+# Virtual environment
+.venv/
+
+# App runtime data (jobs, sqlite db incl. WAL sidecars, media, exports)
+data/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Generated test fixtures (created on demand by tests/fixtures/gen_fixtures.py)
+tests/fixtures/generated/
+
+# Session/agent tooling (not part of the app)
+.remember/
+
+# OS noise
+Thumbs.db
+.DS_Store
