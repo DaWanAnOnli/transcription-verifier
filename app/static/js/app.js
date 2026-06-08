@@ -1,9 +1,9 @@
 /** App bootstrap: routes + view mounting. */
 
-import { api } from "./api.js";
 import { renderDashboard } from "./dashboard.js";
 import { renderEditor } from "./editor.js";
 import { defineRoute, navigate, startRouter } from "./router.js";
+import { store } from "./store.js";
 import { el, errorMessage, showToast } from "./ui.js";
 
 defineRoute("/", "dashboard");
@@ -46,9 +46,12 @@ startRouter(async (route) => {
   }
 });
 
-/** #/jobs/:id resumes at the job's persisted last position. */
+/** #/jobs/:id resumes at the job's persisted last position.
+ *  Entering a job force-refreshes the cached JobDetail so re-opening a job
+ *  (in the same SPA session) never shows stale finished/changed/export state;
+ *  chunk-to-chunk navigation within the editor then reuses that cache. */
 async function redirectToLastPosition(jobId) {
-  const job = await api.getJob(jobId);
+  const job = await store.loadJob(jobId, { force: true });
   if (job.status !== "ready") {
     showToast(
       job.status === "processing"
