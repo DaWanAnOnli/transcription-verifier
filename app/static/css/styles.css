@@ -350,3 +350,15 @@ textarea {
   border-radius: var(--radius);
   color: var(--text-muted);
 }
+
+.warning-banner {
+  background: var(--amber-soft);
+  border: 1px solid var(--amber);
+  border-radius: var(--radius);
+  padding: 0.6rem 0.9rem;
+  margin: 0.5rem 0 1rem;
+  font-size: 0.9rem;
+}
+.warning-banner strong { color: var(--amber); }
+.warning-banner ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+

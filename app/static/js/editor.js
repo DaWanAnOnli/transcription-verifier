@@ -74,7 +74,10 @@ export async function renderEditor(root, params) {
   updatePlayerUi(els, player, player.currentMs, player.playing);
 
   function renderTop() {
-    topEl.replaceChildren(buildHeader(jobId, idx, onExport), buildStrip(jobId, idx));
+    const children = [buildHeader(jobId, idx, onExport), buildStrip(jobId, idx)];
+    const warnings = buildWarnings();
+    if (warnings) children.unshift(warnings);
+    topEl.replaceChildren(...children);
   }
 
   function renderBottom() {
@@ -139,6 +142,17 @@ export async function renderEditor(root, params) {
     }
     player.dispose();
   };
+}
+
+// ------------------------------------------------------------- warnings
+
+function buildWarnings() {
+  const warnings = (store.job && store.job.warnings) || [];
+  if (warnings.length === 0) return null;
+  return el("div", { class: "warning-banner", role: "status" },
+    el("strong", {}, "Heads up"),
+    el("ul", {}, warnings.map((w) => el("li", {}, w))),
+  );
 }
 
 // ------------------------------------------------------------- header
@@ -348,6 +362,7 @@ function buildPlayer(container, player, getChunk, els) {
     // The chunk lies entirely beyond the media's audio (pure trailing silence).
     seekbar.disabled = true;
     playBtn.disabled = true;
+    replayBtn.disabled = true;
     container.replaceChildren(
       row,
       el("p", { class: "muted", style: "margin:.4rem 0 0" }, "No audio for this chunk (beyond the end of the media)."),

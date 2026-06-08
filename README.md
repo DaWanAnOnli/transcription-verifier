@@ -1,23 +1,46 @@
 # Verbatim — SRT transcription verification
 
-A local web app to verify SRT transcriptions against their source audio/video,
-chunk by chunk: play each chunk's audio next to its subtitle text, correct the
-text, mark chunks finished, and export a final corrected SRT once every chunk
-is verified. Every save, finish-toggle, and export is recorded with a
-timestamp; progress survives restarts; multiple jobs can run side by side.
-**The original SRT file is never modified.**
+A local web app for verifying SRT subtitle transcriptions against their source
+audio/video, chunk by chunk. For each chunk you play just that span of audio,
+read the subtitle text beside it, correct the text, and mark the chunk
+finished. Every save, finish-toggle, and export is recorded with a timestamp;
+progress survives restarts; multiple jobs run side by side. **The original SRT
+file is never modified** — all edits live in the app's database and are emitted
+fresh on export.
 
-> Status: under construction. Built in reviewed milestones —
-> M1 scaffold + core logic ✓ · M2 job pipeline · M3 editing APIs ·
-> M4 dashboard UI · M5 editor UI · M6 hardening + docs.
+## How it works
 
-## Quick start
+- A **job** = one SRT + one media file. The media timeline is divided into
+  **chunks** of roughly a chosen length (default 30 s), with boundaries snapped
+  to the gaps between subtitles so **no subtitle is ever split** across chunks.
+  Chunks cover the *entire* timeline — including silence — so you can also catch
+  speech that was never transcribed.
+- **Save** commits a chunk's edits (like a commit). Switching chunks **without
+  saving discards** the edits (after a confirm prompt). A chunk is badged
+  **changed** when its saved text differs from the *original* — edit it back to
+  the original and save, and the badge clears.
+- **Finish** marks a chunk verified (toggleable any time). When *every* chunk is
+  finished, an **Export** button produces the final SRT (original timings,
+  corrected text). Every export is kept and timestamped.
+- **Resume**: each job remembers your last chunk; reopen it to pick up where you
+  left off.
+
+## Requirements
+
+- **Python 3.14** (invoked as `py` on Windows) — verified on 3.14.3.
+- **Node.js** is optional, only for the headless frontend tests. The app itself
+  has **no build step**.
+- **ffmpeg/ffprobe** — *not* required to be installed system-wide (see below).
+
+## Quick start (Windows / PowerShell)
 
 ```powershell
-.\run.ps1     # creates .venv + installs deps on first run, resolves ffmpeg, starts the server
+.\run.ps1
 ```
 
-Then open http://127.0.0.1:8000.
+On first run this creates `.venv`, installs dependencies, resolves ffmpeg, and
+starts the server at <http://127.0.0.1:8000>. Open that URL, create a job, and
+start verifying.
 
 Manual setup:
 
@@ -25,26 +48,111 @@ Manual setup:
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-pytest          # fast test suite (no ffmpeg needed)
 python -m uvicorn app.main:app --port 8000
 ```
 
-## ffmpeg
+## ffmpeg resolution
 
-No system ffmpeg install is required. Binaries are resolved in this order:
+No system ffmpeg install is needed. Binaries are resolved in this order (first
+hit wins, cached for the server's lifetime):
 
-1. `VERBATIM_FFMPEG` / `VERBATIM_FFPROBE` environment variables (paths to binaries)
-2. `ffmpeg` / `ffprobe` on the system `PATH`
-3. The pip-installed `static-ffmpeg` package — **downloads ~100 MB of binaries
-   on first use** (one-time; needs network)
+1. **`VERBATIM_FFMPEG` / `VERBATIM_FFPROBE`** environment variables (absolute
+   paths to the binaries) — the offline escape hatch.
+2. **`ffmpeg` / `ffprobe` on your `PATH`** (if you've installed them yourself).
+3. The pip-installed **`static-ffmpeg`** package, which **downloads ~100 MB of
+   binaries on first use** (one-time, needs network).
 
-`run.ps1` performs this resolution at every launch (instant once resolved).
+`run.ps1` resolves ffmpeg at every launch (instant once resolved). The very
+first job — or the first launch — may pause while the binaries download. If
+resolution fails, the server still starts; jobs created without ffmpeg land in
+an **error** state with a clear message and a **Retry** button (retry once
+ffmpeg is available).
 
-## Data layout
+To use ffmpeg you installed elsewhere instead of the download:
 
-All app state lives in `data/` (gitignored): the SQLite database plus one
-directory per job (`original.srt` kept byte-identical, the uploaded media,
-the extracted audio track, and `exports/`). Back up `data/` to back up
-everything; delete it to reset the app.
+```powershell
+$env:VERBATIM_FFMPEG  = "C:\path\to\ffmpeg.exe"
+$env:VERBATIM_FFPROBE = "C:\path\to\ffprobe.exe"
+.\run.ps1
+```
 
-*(Full documentation lands in milestone M6.)*
+## Data, backup, and reset
+
+All application state lives in **`data/`** (gitignored):
+
+```
+data/
+  verbatim.db            SQLite database (+ -wal/-shm sidecars)
+  jobs/<job-id>/
+    original.srt         the exact uploaded bytes — never rewritten
+    media.<ext>          the uploaded media
+    audio.m4a            the extracted, browser-playable audio track
+    exports/             every exported SRT, timestamped
+```
+
+- **Back up** the app by copying `data/`.
+- **Reset** the app by deleting `data/` (this removes every job).
+- Large uploads are streamed to disk; the OS temp dir (`%TEMP%`) needs room for
+  the multipart spool while an upload is in flight.
+
+## Configuration (environment variables)
+
+| Variable | Purpose |
+|---|---|
+| `VERBATIM_DATA_DIR` | Override the `data/` location |
+| `VERBATIM_FFMPEG` / `VERBATIM_FFPROBE` | Explicit binary paths (step 1 above) |
+| `VERBATIM_FAKE_MEDIA=1` | Use the deterministic no-ffmpeg backend (tests only) |
+| `VERBATIM_SYNC_PROCESSING=1` | Process jobs inline instead of in a background thread (tests only) |
+
+## Testing
+
+```powershell
+# Fast suite (no ffmpeg needed) — pure logic, services, and HTTP API
+pytest
+
+# Integration suite — REAL ffmpeg (first run downloads binaries); full E2E workflow
+pytest -m integration
+
+# Headless frontend tests — exercise the real store/player/editor modules
+# (DOM-free + minimal-shim harness; boots a throwaway server)
+.\tests\js\run.ps1
+```
+
+The fast suite covers SRT parsing/encoding, the chunking invariants
+(full-timeline tiling, no split, randomized property test), the job/edit/finish/
+export services (including the changed-vs-original semantics and original-SRT
+byte-identity), and every API endpoint. The integration suite probes/extracts
+real media and runs the entire create → edit → finish → export → resume loop,
+including an MKV to prove format independence.
+
+## Notes & limitations
+
+- **Chunk length is fixed per job** at creation. Re-chunking would orphan
+  committed edits, so to change granularity, create a new job.
+- **Single user, no auth** — intended to run locally. Two browser tabs editing
+  the same chunk is last-write-wins.
+- The `srt` library is unmaintained but pure-Python and guarded by round-trip
+  tests; it can be vendored if ever needed.
+
+## Project layout
+
+```
+app/
+  config.py errors.py db.py        configuration, typed errors, sqlite (WAL, per-thread)
+  srt_utils.py chunking.py         SRT parse/compose, window-snapping chunker (pure)
+  media.py                         ffmpeg resolution ladder + probe/extract backends
+  jobs.py                          service layer (lifecycle, edits, events, export)
+  models.py main.py                Pydantic API models, FastAPI app + routes
+  static/                          vanilla-JS SPA (no build step)
+tests/                             pytest suites + headless JS tests + fixtures
+```
+
+## Troubleshooting
+
+- **First job is slow / "ffmpeg could not be resolved"** — the static-ffmpeg
+  download is running or was blocked. Wait, or set `VERBATIM_FFMPEG`/
+  `VERBATIM_FFPROBE`, or install ffmpeg on `PATH`, then **Retry** the job.
+- **A job shows "error"** — open the dashboard to read the message and click
+  **Retry**. Common cause: a media file with no audio stream.
+- **Subtitles run past the end of the media** — allowed; the editor shows a
+  warning and playback stops at the audio's end.

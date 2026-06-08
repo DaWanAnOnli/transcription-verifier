@@ -113,6 +113,21 @@ test("renders an empty (cue-less) chunk with the silence placeholder", async () 
   dispose();
 });
 
+test("surfaces job warnings (cues past media end) in the editor", async () => {
+  store.clear();
+  // single cue ending at 90s but FakeBackend media is 60s -> cue-past-media warning
+  const id = await createJob([[0, 90000, "long cue past the media end"]], 30);
+  const job = await store.loadJob(id);
+  assert.ok((job.warnings || []).some((w) => /past the end of the media/.test(w)),
+    "backend should record a cue-past-media warning");
+
+  const root = new globalThis.Element("div");
+  const dispose = await renderEditor(root, { id, idx: "0" });
+  assert.match(root.textContent, /Heads up/, "warning banner rendered");
+  assert.match(root.textContent, /past the end of the media/);
+  dispose();
+});
+
 test("export control appears only after every chunk is finished", async () => {
   store.clear();
   const id = await createJob([
