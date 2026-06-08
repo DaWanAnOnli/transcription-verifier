@@ -32,15 +32,20 @@ fresh on export.
   has **no build step**.
 - **ffmpeg/ffprobe** — *not* required to be installed system-wide (see below).
 
-## Quick start (Windows / PowerShell)
+## Quick start (Windows 11)
 
-```powershell
-.\run.ps1
-```
+**Double-click `run.cmd`** (or run `run.cmd` from a terminal in this folder).
 
 On first run this creates `.venv`, installs dependencies, resolves ffmpeg, and
 starts the server at <http://127.0.0.1:8000>. Open that URL, create a job, and
 start verifying.
+
+`run.cmd` is a plain batch file, so it works on a fresh machine with no extra
+steps. Prefer PowerShell? `.\run.ps1` does the exact same thing — but if you see
+*"running scripts is disabled on this system"*, either run it once as
+`powershell -ExecutionPolicy Bypass -File run.ps1`, or enable local scripts for
+your account permanently with
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 Manual setup:
 
